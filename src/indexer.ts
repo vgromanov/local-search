@@ -104,6 +104,8 @@ function valueAsString(value: unknown): string {
   return String(value);
 }
 
+const INDEX_EMBED_BATCH_SIZE = 64;
+
 export class VaultIndexer {
   private isIndexing = false;
   private lastIndexedAt = "";
@@ -172,7 +174,12 @@ export class VaultIndexer {
 
     const settings = this.getSettings();
     const chunks = chunkText(file, prepared.body, prepared.metadata, settings.chunkSize, settings.chunkOverlap);
-    const vectors = await this.modelClient.embed(chunks.map((chunk) => chunk.text));
+    const vectors: number[][] = [];
+    for (let offset = 0; offset < chunks.length; offset += INDEX_EMBED_BATCH_SIZE) {
+      const batchTexts = chunks.slice(offset, offset + INDEX_EMBED_BATCH_SIZE).map((chunk) => chunk.text);
+      const batchVectors = await this.modelClient.embed(batchTexts);
+      vectors.push(...batchVectors);
+    }
     const records: VectorRecord[] = chunks.map((chunk, index) => ({
       ...chunk,
       ...prepared.metadata,

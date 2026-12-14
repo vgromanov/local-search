@@ -63,3 +63,30 @@ export function shouldRunAnotherOptimizePass(
   if (previousBytes <= 0) return false;
   return Math.abs(currentBytes - previousBytes) > previousBytes * tolerance;
 }
+
+export const OPTIMIZE_MIN_MUTATIONS = 20;
+export const OPTIMIZE_COOLDOWN_MS = 10 * 60 * 1000;
+
+export type OptimizeDrainState = {
+  pendingMutations: number;
+  lastOptimizeAtMs: number;
+  nowMs: number;
+  minMutations?: number;
+  cooldownMs?: number;
+};
+
+/**
+ * Decide whether a drained index queue should run LanceDB `optimize()`.
+ *
+ * Running `optimize()` after every single keystroke edit rewrites the FTS index
+ * into a new `_indices/<uuid>` directory each time; throttling by mutation count
+ * or cooldown avoids continuous compaction churn while keeping disk/fragments bounded.
+ */
+export function shouldOptimizeAfterDrain(state: OptimizeDrainState): boolean {
+  if (state.pendingMutations <= 0) return false;
+  const minMutations = state.minMutations ?? OPTIMIZE_MIN_MUTATIONS;
+  const cooldownMs = state.cooldownMs ?? OPTIMIZE_COOLDOWN_MS;
+  if (state.pendingMutations >= minMutations) return true;
+  if (state.lastOptimizeAtMs <= 0) return true;
+  return state.nowMs - state.lastOptimizeAtMs >= cooldownMs;
+}

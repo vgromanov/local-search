@@ -4,6 +4,7 @@ import { normalizePath } from "obsidian";
 import type { CompactResult, IndexDecision, LanceVectorStore } from "./vectorStore";
 import { formatBytes } from "./vectorStore";
 import type { VaultIndexer } from "./indexer";
+import { shouldOptimizeAfterDrain } from "./lanceOptimize";
 import { createCoalescedSaver, parseStoredQueue } from "./queueStore";
 import type { QueueItem, StoredQueue } from "./queueStore";
 
@@ -44,6 +45,8 @@ export class PersistentIndexQueue {
   private stopped = false;
   private stats: QueueStats = emptyStats();
   private maintenanceRunning = false;
+  private pendingMutations = 0;
+  private lastOptimizeAtMs = 0;
   private readonly save = createCoalescedSaver(() => this.writeQueue());
 
   constructor(
@@ -107,6 +110,8 @@ export class PersistentIndexQueue {
     try {
       new Notice("Local Smart Lookup: compacting index (search may slow)...");
       const result = await this.store.compactUntilStable(5);
+      this.pendingMutations = 0;
+      this.lastOptimizeAtMs = Date.now();
       await this.indexer.persistIndexMeta();
       new Notice(
         `Local Smart Lookup: compact done — ${formatBytes(result.beforeBytes)} → ${formatBytes(result.afterBytes)} (${result.passes} pass${result.passes === 1 ? "" : "es"}).`
@@ -129,6 +134,8 @@ export class PersistentIndexQueue {
         this.timer = null;
       }
       this.items.clear();
+      this.pendingMutations = 0;
+      this.lastOptimizeAtMs = 0;
       await this.save();
       new Notice("Local Smart Lookup: wiping index...");
       await this.store.wipeIndex();
@@ -189,8 +196,14 @@ export class PersistentIndexQueue {
         try {
           const decision = await this.indexer.indexFile(file);
           this.stats.processed++;
-          if (countsAsEmbedded(decision)) this.stats.embedded++;
-          if (decision === "metadata-only") this.stats.metadataOnly++;
+          if (countsAsEmbedded(decision)) {
+            this.stats.embedded++;
+            this.pendingMutations++;
+          }
+          if (decision === "metadata-only") {
+            this.stats.metadataOnly++;
+            this.pendingMutations++;
+          }
           if (decision === "unchanged") this.stats.unchanged++;
           this.stats.lastError = "";
         } catch (error) {
@@ -216,11 +229,21 @@ export class PersistentIndexQueue {
       if (!this.stopped && this.items.size > 0) {
         this.schedule(10_000);
       } else if (!this.stopped && !this.maintenanceRunning) {
-        // Queue drained: fold new fragments into vector + FTS indexes and prune
-        // old Lance versions so disk usage stays bounded.
-        await this.store.optimize();
-        await this.store.ensureLexicalIndex();
-        await this.indexer.persistIndexMeta();
+        if (shouldOptimizeAfterDrain({
+          pendingMutations: this.pendingMutations,
+          lastOptimizeAtMs: this.lastOptimizeAtMs,
+          nowMs: Date.now()
+        })) {
+          // Queue drained with enough mutations or elapsed cooldown: fold new
+          // fragments into vector + FTS indexes and prune old Lance versions.
+          await this.store.optimize();
+          this.pendingMutations = 0;
+          this.lastOptimizeAtMs = Date.now();
+          await this.store.ensureLexicalIndex();
+          await this.indexer.persistIndexMeta();
+        } else if (this.pendingMutations > 0) {
+          await this.store.ensureLexicalIndex();
+        }
       }
     }
   }

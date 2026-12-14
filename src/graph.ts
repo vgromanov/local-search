@@ -151,7 +151,13 @@ export function createLinkGraphIndexFromApp(app: App): LinkGraphIndex {
   });
 }
 
-export function createLinkGraphIndex(host: LinkGraphHost): LinkGraphIndex {
+export const MAX_GRAPH_CACHE_ENTRIES = 16;
+
+export function createLinkGraphIndex(
+  host: LinkGraphHost,
+  maxEntries = MAX_GRAPH_CACHE_ENTRIES
+): LinkGraphIndex {
+  const cap = Math.max(1, Math.floor(maxEntries));
   const cache = new Map<string, LinkGraph>();
   let disposed = false;
   const unsubscribe = host.subscribe(() => {
@@ -164,8 +170,18 @@ export function createLinkGraphIndex(host: LinkGraphHost): LinkGraphIndex {
       validateQuery(query);
       const key = cacheKey(query);
       const hit = cache.get(key);
-      if (hit) return hit;
+      if (hit) {
+        // Refresh LRU order.
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
       const graph = buildGraph(host, query);
+      while (cache.size >= cap) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
       cache.set(key, graph);
       return graph;
     },

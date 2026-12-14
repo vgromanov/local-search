@@ -424,6 +424,30 @@ describe("cache invalidation", () => {
     assert.equal(fake.lists(), 1);
   });
 
+  it("evicts least-recently-used graphs when cache exceeds maxEntries", () => {
+    const fake = createHost([{ path: "a.md", cache: fm({ id: "a" }) }]);
+    const index = createLinkGraphIndex(fake.host, 2);
+    const q1 = query([{ source: "a" }]);
+    const q2 = query([{ source: "b" }]);
+    const q3 = query([{ source: "c" }]);
+
+    const g1 = index.get(q1);
+    index.get(q2);
+    // Touch q1 so q2 becomes the LRU entry.
+    assert.equal(index.get(q1), g1);
+    assert.equal(fake.lists(), 2);
+
+    // Inserting q3 should evict q2, keeping q1 cached.
+    index.get(q3);
+    assert.equal(fake.lists(), 3);
+    assert.equal(index.get(q1), g1);
+    assert.equal(fake.lists(), 3);
+
+    // Re-fetching q2 rebuilds it.
+    index.get(q2);
+    assert.equal(fake.lists(), 4);
+  });
+
   it("subscribes through the app adapter and drops the cache on rename", () => {
     let files = [{ path: "A.md" }];
     const listeners: Record<string, () => void> = {};

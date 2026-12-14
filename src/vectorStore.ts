@@ -37,8 +37,27 @@ export type CompactResult = {
   versionsRemovedReported: number;
 };
 
+type LanceSession = {
+  sizeBytes?: () => bigint;
+  approxNumItems?: () => number;
+};
+
+type ArrowColumnLike = {
+  get: (index: number) => unknown;
+};
+
+type ArrowBatchLike = {
+  numRows: number;
+  getChild?: (name: string) => ArrowColumnLike | null;
+  toArray?: () => Record<string, unknown>[];
+};
+
 type LanceDbModule = {
-  connect: (uri: string) => Promise<Connection>;
+  connect: (uriOrOptions: string | { uri: string; session?: LanceSession }) => Promise<Connection>;
+  Session?: new (
+    indexCacheSizeBytes?: bigint | null,
+    metadataCacheSizeBytes?: bigint | null
+  ) => LanceSession;
   Index: {
     fts: (options?: FtsOptions) => unknown;
   };
@@ -51,6 +70,7 @@ type Query = {
   offset: (offset: number) => Query;
   orderBy: (ordering: Array<{ columnName: string; order?: "asc" | "desc" }> | { columnName: string; order?: "asc" | "desc" }) => Query;
   fullTextSearch: (query: string, options?: { columns?: string[] }) => Query;
+  execute?: (options?: { maxBatchLength?: number; timeoutMs?: number }) => AsyncIterable<ArrowBatchLike>;
   toArray: () => Promise<Record<string, unknown>[]>;
 };
 
@@ -408,9 +428,36 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
+/**
+ * LanceDB defaults to 6 GiB index cache + 1 GiB metadata cache per Session,
+ * which retains deleted `_indices/<uuid>` FTS versions and gigabytes of native
+ * memory inside Obsidian's Electron renderer. Cap both to desktop-friendly sizes.
+ */
+const LANCE_INDEX_CACHE_BYTES = BigInt(32 * 1024 * 1024);
+const LANCE_METADATA_CACHE_BYTES = BigInt(16 * 1024 * 1024);
+const STREAM_BATCH_SIZE = 4096;
+const REWRITE_BATCH_SIZE = 1024;
+
+const LANCE_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+  LANCE_IO_THREADS: "2",
+  LANCE_CPU_THREADS: "2",
+  LANCE_DEFAULT_BATCH_SIZE: "1024",
+  LANCE_DEFAULT_FRAGMENT_READAHEAD: "1",
+  LANCE_DEFAULT_IO_BUFFER_SIZE: String(32 * 1024 * 1024)
+};
+
+function applyLanceEnvDefaults(): void {
+  for (const [key, value] of Object.entries(LANCE_ENV_DEFAULTS)) {
+    if (process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
+
 export class LanceVectorStore {
   private connection: Connection | null = null;
   private table: Table | null = null;
+  private session: LanceSession | null = null;
   private lancedb: LanceDbModule | null = null;
   private dbPath: string;
   private metaPath: string;
@@ -419,6 +466,8 @@ export class LanceVectorStore {
   private lexicalColumn = "text";
   private lexicalIndexReady = false;
   private didResetSchema = false;
+  private activeReads = 0;
+  private retiredHandles: Array<{ table: Table | null; connection: Connection | null }> = [];
   /** Serializes all Lance writers + optimize/wipe (required for deleteUnverified). */
   private mutationTail: Promise<unknown> = Promise.resolve();
 
@@ -432,6 +481,50 @@ export class LanceVectorStore {
     const run = this.mutationTail.then(fn, fn);
     this.mutationTail = run.then(() => undefined, () => undefined);
     return run;
+  }
+
+  private async withRead<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeReads++;
+    try {
+      return await fn();
+    } finally {
+      this.activeReads--;
+      if (this.activeReads === 0 && this.retiredHandles.length > 0) {
+        const retired = this.retiredHandles.splice(0, this.retiredHandles.length);
+        for (const handle of retired) {
+          try {
+            handle.table?.close();
+            handle.connection?.close();
+          } catch {
+            // ignore close errors on retired handles
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Detach the current Table/Connection/Session so LanceDB drops cached
+   * readers and file descriptors from previous index versions. Closes eagerly
+   * when no reads are in flight, or defers until active reads finish.
+   */
+  private recycleConnectionUnlocked(): void {
+    const oldTable = this.table;
+    const oldConnection = this.connection;
+    this.table = null;
+    this.connection = null;
+    this.session = null;
+    if (!oldTable && !oldConnection) return;
+    if (this.activeReads === 0) {
+      try {
+        oldTable?.close();
+        oldConnection?.close();
+      } catch {
+        // ignore close errors during recycle
+      }
+    } else {
+      this.retiredHandles.push({ table: oldTable, connection: oldConnection });
+    }
   }
 
   /** Absolute path to the on-disk LanceDB directory. */
@@ -460,6 +553,16 @@ export class LanceVectorStore {
     this.connection?.close();
     this.table = null;
     this.connection = null;
+    this.session = null;
+    const retired = this.retiredHandles.splice(0, this.retiredHandles.length);
+    for (const handle of retired) {
+      try {
+        handle.table?.close();
+        handle.connection?.close();
+      } catch {
+        // ignore close errors on shutdown
+      }
+    }
   }
 
   async readIndexMeta(): Promise<IndexMeta | null> {
@@ -484,41 +587,72 @@ export class LanceVectorStore {
   }
 
   async sampleIndexedEmbedding(): Promise<{ embeddingModel: string; embeddingDim: number } | null> {
-    const table = await this.getTable();
-    if (!table) return null;
-    const rows = await table.query().select(["embedding_model", "embedding_dim"]).limit(1).toArray();
-    if (rows.length === 0) return null;
-    return {
-      embeddingModel: String(rows[0].embedding_model ?? ""),
-      embeddingDim: Number(rows[0].embedding_dim ?? 0)
-    };
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return null;
+      const rows = await table.query().select(["embedding_model", "embedding_dim"]).limit(1).toArray();
+      if (rows.length === 0) return null;
+      return {
+        embeddingModel: String(rows[0].embedding_model ?? ""),
+        embeddingDim: Number(rows[0].embedding_dim ?? 0)
+      };
+    });
   }
 
   /** Distinct (embedding_model, embedding_dim) pairs present in the store. */
   async listIndexedEmbeddingRegimes(): Promise<Array<{ embedding_model: string; embedding_dim: number }>> {
-    const table = await this.getTable();
-    if (!table) return [];
-    const rows = await table.query().select(["embedding_model", "embedding_dim"]).toArray();
-    const seen = new Map<string, { embedding_model: string; embedding_dim: number }>();
-    for (const row of rows) {
-      const embedding_model = String(row.embedding_model ?? "");
-      const embedding_dim = Number(row.embedding_dim ?? 0);
-      const key = `${embedding_model}::${embedding_dim}`;
-      if (!seen.has(key)) seen.set(key, { embedding_model, embedding_dim });
-    }
-    return Array.from(seen.values());
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return [];
+      const seen = new Map<string, { embedding_model: string; embedding_dim: number }>();
+      const query = table.query().select(["embedding_model", "embedding_dim"]);
+      if (typeof query.execute === "function") {
+        for await (const batch of query.execute({ maxBatchLength: STREAM_BATCH_SIZE })) {
+          const modelCol = batch.getChild?.("embedding_model");
+          const dimCol = batch.getChild?.("embedding_dim");
+          if (modelCol && dimCol) {
+            for (let i = 0; i < batch.numRows; i++) {
+              const embedding_model = String(modelCol.get(i) ?? "");
+              const embedding_dim = Number(dimCol.get(i) ?? 0);
+              const key = `${embedding_model}::${embedding_dim}`;
+              if (!seen.has(key)) seen.set(key, { embedding_model, embedding_dim });
+            }
+          } else if (typeof batch.toArray === "function") {
+            for (const row of batch.toArray()) {
+              const embedding_model = String(row.embedding_model ?? "");
+              const embedding_dim = Number(row.embedding_dim ?? 0);
+              const key = `${embedding_model}::${embedding_dim}`;
+              if (!seen.has(key)) seen.set(key, { embedding_model, embedding_dim });
+            }
+          }
+        }
+        return Array.from(seen.values());
+      }
+      const rows = await query.toArray();
+      for (const row of rows) {
+        const embedding_model = String(row.embedding_model ?? "");
+        const embedding_dim = Number(row.embedding_dim ?? 0);
+        const key = `${embedding_model}::${embedding_dim}`;
+        if (!seen.has(key)) seen.set(key, { embedding_model, embedding_dim });
+      }
+      return Array.from(seen.values());
+    });
   }
 
   async count(): Promise<number> {
-    const table = await this.getTable();
-    return table ? table.countRows() : 0;
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      return table ? table.countRows() : 0;
+    });
   }
 
   /** Count rows matching a compiler-emitted SQL predicate (SI path). */
   async countFiltered(whereSql?: string): Promise<number> {
-    const table = await this.getTable();
-    if (!table) return 0;
-    return whereSql?.trim() ? table.countRows(whereSql) : table.countRows();
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return 0;
+      return whereSql?.trim() ? table.countRows(whereSql) : table.countRows();
+    });
   }
 
   /**
@@ -529,20 +663,22 @@ export class LanceVectorStore {
     whereSql: string | undefined,
     limit = 5
   ): Promise<Array<Record<string, unknown>>> {
-    const table = await this.getTable();
-    if (!table) return [];
-    let query = table.query().select([
-      "id",
-      "path",
-      "uuid",
-      "workspace",
-      "date_bucket",
-      "type",
-      "mtime",
-      "schema_ver"
-    ]);
-    if (whereSql?.trim()) query = query.where(whereSql);
-    return query.limit(Math.max(1, limit)).toArray();
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return [];
+      let query = table.query().select([
+        "id",
+        "path",
+        "uuid",
+        "workspace",
+        "date_bucket",
+        "type",
+        "mtime",
+        "schema_ver"
+      ]);
+      if (whereSql?.trim()) query = query.where(whereSql);
+      return query.limit(Math.max(1, limit)).toArray();
+    });
   }
 
   /**
@@ -555,39 +691,40 @@ export class LanceVectorStore {
     limit: number;
     cursor?: string | null;
   }): Promise<{ rows: Array<Record<string, unknown>>; next_cursor: string | null }> {
-    const table = await this.getTable();
-    if (!table) return { rows: [], next_cursor: null };
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return { rows: [], next_cursor: null };
 
-    const selectCols = Array.from(new Set(["id", ...options.fields]));
-    let query = table.query().select(selectCols).orderBy({ columnName: "id", order: "asc" });
+      const selectCols = Array.from(new Set(["id", ...options.fields]));
+      let query = table.query().select(selectCols).orderBy({ columnName: "id", order: "asc" });
 
-    const predicates: string[] = [];
-    if (options.whereSql?.trim()) predicates.push(`(${options.whereSql.trim()})`);
-    if (options.cursor) {
-      const escaped = options.cursor.replace(/'/g, "''");
-      predicates.push(`(id > '${escaped}')`);
-    }
-    if (predicates.length > 0) {
-      query = query.where(predicates.join(" AND "));
-    }
+      const predicates: string[] = [];
+      if (options.whereSql?.trim()) predicates.push(`(${options.whereSql.trim()})`);
+      if (options.cursor) {
+        const escaped = options.cursor.replace(/'/g, "''");
+        predicates.push(`(id > '${escaped}')`);
+      }
+      if (predicates.length > 0) {
+        query = query.where(predicates.join(" AND "));
+      }
 
-    const fetchLimit = Math.max(1, options.limit) + 1;
-    const rows = await query.limit(fetchLimit).toArray();
-    const page = rows.slice(0, options.limit);
-    const hasMore = rows.length > options.limit;
-    const last = page[page.length - 1];
-    const next_cursor = hasMore && last ? String(last.id ?? "") : null;
-    return {
-      rows: page.map((row) => {
-        const out: Record<string, unknown> = {};
-        for (const field of options.fields) {
-          out[field] = row[field] ?? null;
-        }
-        // Always include id for cursor consumers even if not requested? Prefer only requested fields per DoD.
-        return out;
-      }),
-      next_cursor
-    };
+      const fetchLimit = Math.max(1, options.limit) + 1;
+      const rows = await query.limit(fetchLimit).toArray();
+      const page = rows.slice(0, options.limit);
+      const hasMore = rows.length > options.limit;
+      const last = page[page.length - 1];
+      const next_cursor = hasMore && last ? String(last.id ?? "") : null;
+      return {
+        rows: page.map((row) => {
+          const out: Record<string, unknown> = {};
+          for (const field of options.fields) {
+            out[field] = row[field] ?? null;
+          }
+          return out;
+        }),
+        next_cursor
+      };
+    });
   }
 
   /** Keyset vector export for SI get_vectors (id ascending). */
@@ -607,114 +744,142 @@ export class LanceVectorStore {
     }>;
     next_cursor: string | null;
   }> {
-    const table = await this.getTable();
-    if (!table) return { items: [], next_cursor: null };
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return { items: [], next_cursor: null };
 
-    const selectCols = [
-      "id",
-      "path",
-      "uuid",
-      "vector",
-      "folder",
-      "type",
-      "workspace",
-      "date_bucket",
-      "project",
-      "status",
-      "mtime",
-      "schema_ver",
-      "embedding_dim"
-    ];
-    if (options.includeText) selectCols.push("text");
+      const selectCols = [
+        "id",
+        "path",
+        "uuid",
+        "vector",
+        "folder",
+        "type",
+        "workspace",
+        "date_bucket",
+        "project",
+        "status",
+        "mtime",
+        "schema_ver",
+        "embedding_dim"
+      ];
+      if (options.includeText) selectCols.push("text");
 
-    let query = table.query().select(selectCols).orderBy({ columnName: "id", order: "asc" });
-    const predicates: string[] = [];
-    if (options.whereSql?.trim()) predicates.push(`(${options.whereSql.trim()})`);
-    if (options.cursor) {
-      const escaped = options.cursor.replace(/'/g, "''");
-      predicates.push(`(id > '${escaped}')`);
-    }
-    if (predicates.length > 0) {
-      query = query.where(predicates.join(" AND "));
-    }
-
-    const fetchLimit = Math.max(1, options.limit) + 1;
-    const rows = await query.limit(fetchLimit).toArray();
-    const page = rows.slice(0, options.limit);
-    const hasMore = rows.length > options.limit;
-    const last = page[page.length - 1];
-    const next_cursor = hasMore && last ? String(last.id ?? "") : null;
-
-    const items = page.map((row) => {
-      const vector = coerceVector(row.vector) ?? [];
-      const item: {
-        chunk_id: string;
-        path: string;
-        uuid: string;
-        vector: number[];
-        text?: string;
-        metadata: Record<string, unknown>;
-      } = {
-        chunk_id: String(row.id ?? ""),
-        path: String(row.path ?? ""),
-        uuid: String(row.uuid ?? ""),
-        vector,
-        metadata: {
-          folder: String(row.folder ?? ""),
-          type: String(row.type ?? ""),
-          workspace: String(row.workspace ?? ""),
-          date_bucket: String(row.date_bucket ?? ""),
-          project: String(row.project ?? ""),
-          status: String(row.status ?? ""),
-          mtime: Number(row.mtime ?? 0),
-          schema_ver: String(row.schema_ver ?? ""),
-          embedding_dim: Number(row.embedding_dim ?? vector.length)
-        }
-      };
-      if (options.includeText) {
-        item.text = String(row.text ?? "");
+      let query = table.query().select(selectCols).orderBy({ columnName: "id", order: "asc" });
+      const predicates: string[] = [];
+      if (options.whereSql?.trim()) predicates.push(`(${options.whereSql.trim()})`);
+      if (options.cursor) {
+        const escaped = options.cursor.replace(/'/g, "''");
+        predicates.push(`(id > '${escaped}')`);
       }
-      return item;
-    });
+      if (predicates.length > 0) {
+        query = query.where(predicates.join(" AND "));
+      }
 
-    return { items, next_cursor };
+      const fetchLimit = Math.max(1, options.limit) + 1;
+      const rows = await query.limit(fetchLimit).toArray();
+      const page = rows.slice(0, options.limit);
+      const hasMore = rows.length > options.limit;
+      const last = page[page.length - 1];
+      const next_cursor = hasMore && last ? String(last.id ?? "") : null;
+
+      const items = page.map((row) => {
+        const vector = coerceVector(row.vector) ?? [];
+        const item: {
+          chunk_id: string;
+          path: string;
+          uuid: string;
+          vector: number[];
+          text?: string;
+          metadata: Record<string, unknown>;
+        } = {
+          chunk_id: String(row.id ?? ""),
+          path: String(row.path ?? ""),
+          uuid: String(row.uuid ?? ""),
+          vector,
+          metadata: {
+            folder: String(row.folder ?? ""),
+            type: String(row.type ?? ""),
+            workspace: String(row.workspace ?? ""),
+            date_bucket: String(row.date_bucket ?? ""),
+            project: String(row.project ?? ""),
+            status: String(row.status ?? ""),
+            mtime: Number(row.mtime ?? 0),
+            schema_ver: String(row.schema_ver ?? ""),
+            embedding_dim: Number(row.embedding_dim ?? vector.length)
+          }
+        };
+        if (options.includeText) {
+          item.text = String(row.text ?? "");
+        }
+        return item;
+      });
+
+      return { items, next_cursor };
+    });
   }
 
   async paths(): Promise<Set<string>> {
-    const table = await this.getTable();
-    if (!table) return new Set();
-    const rows = await table.query().select(["path"]).toArray();
-    return new Set(rows.map((row) => String(row.path)));
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return new Set();
+      const result = new Set<string>();
+      const query = table.query().select(["path"]);
+      if (typeof query.execute === "function") {
+        for await (const batch of query.execute({ maxBatchLength: STREAM_BATCH_SIZE })) {
+          const pathCol = batch.getChild?.("path");
+          if (pathCol) {
+            for (let i = 0; i < batch.numRows; i++) {
+              result.add(String(pathCol.get(i)));
+            }
+          } else if (typeof batch.toArray === "function") {
+            for (const row of batch.toArray()) {
+              result.add(String(row.path));
+            }
+          }
+        }
+        return result;
+      }
+      const rows = await query.toArray();
+      for (const row of rows) result.add(String(row.path));
+      return result;
+    });
+  }
+
+  async deletePath(path: string): Promise<void> {
+    return this.withMutationLock(() => this.deletePathUnlocked(path));
   }
 
   async stateForPath(path: string): Promise<ExistingPathState> {
-    const table = await this.getTable();
-    if (!table) return { exists: false };
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return { exists: false };
 
-    const rows = await table.query()
-      .where(pathWhere(path))
-      .select([
-        "content_hash",
-        "body_hash",
-        "frontmatter_hash",
-        "chunking_config_hash",
-        "embedding_model",
-        "embedding_dim"
-      ])
-      .limit(1)
-      .toArray();
+      const rows = await table.query()
+        .where(pathWhere(path))
+        .select([
+          "content_hash",
+          "body_hash",
+          "frontmatter_hash",
+          "chunking_config_hash",
+          "embedding_model",
+          "embedding_dim"
+        ])
+        .limit(1)
+        .toArray();
 
-    if (rows.length === 0) return { exists: false };
-    const row = rows[0];
-    return {
-      exists: true,
-      contentHash: String(row.content_hash ?? ""),
-      bodyHash: String(row.body_hash ?? ""),
-      frontmatterHash: String(row.frontmatter_hash ?? ""),
-      chunkingConfigHash: String(row.chunking_config_hash ?? ""),
-      embeddingModel: String(row.embedding_model ?? ""),
-      embeddingDim: Number(row.embedding_dim ?? 0)
-    };
+      if (rows.length === 0) return { exists: false };
+      const row = rows[0];
+      return {
+        exists: true,
+        contentHash: String(row.content_hash ?? ""),
+        bodyHash: String(row.body_hash ?? ""),
+        frontmatterHash: String(row.frontmatter_hash ?? ""),
+        chunkingConfigHash: String(row.chunking_config_hash ?? ""),
+        embeddingModel: String(row.embedding_model ?? ""),
+        embeddingDim: Number(row.embedding_dim ?? 0)
+      };
+    });
   }
 
   decideIndex(existing: ExistingPathState, next: {
@@ -817,16 +982,18 @@ export class LanceVectorStore {
   }
 
   async search(vector: number[], options: SearchOptions = {}): Promise<SearchResult[]> {
-    const table = await this.getTable();
-    if (!table) return [];
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return [];
 
-    const limit = Math.max(1, options.limit ?? 10);
-    let query = table.vectorSearch(vector).distanceType("cosine").limit(limit);
-    const where = buildWhere(options);
-    if (where) query = query.where(where);
+      const limit = Math.max(1, options.limit ?? 10);
+      let query = table.vectorSearch(vector).distanceType("cosine").limit(limit);
+      const where = buildWhere(options);
+      if (where) query = query.where(where);
 
-    const rows = await query.select([...SEARCH_COLUMNS, "_distance"]).toArray();
-    return rows.map(fromRow);
+      const rows = await query.select([...SEARCH_COLUMNS, "_distance"]).toArray();
+      return rows.map(fromRow);
+    });
   }
 
   async getVectorByChunkId(chunkId: string): Promise<{
@@ -835,24 +1002,26 @@ export class LanceVectorStore {
     path: string;
     uuid: string;
   } | null> {
-    const table = await this.getTable();
-    if (!table) return null;
-    const escaped = chunkId.replace(/'/g, "''");
-    const rows = await table.query()
-      .where(`id = '${escaped}'`)
-      .select(["id", "path", "uuid", "vector", "embedding_dim"])
-      .limit(1)
-      .toArray();
-    if (rows.length === 0) return null;
-    const row = rows[0];
-    const vector = coerceVector(row.vector);
-    if (!vector || vector.length === 0) return null;
-    return {
-      vector,
-      embeddingDim: Number(row.embedding_dim ?? vector.length),
-      path: String(row.path ?? ""),
-      uuid: String(row.uuid ?? "")
-    };
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return null;
+      const escaped = chunkId.replace(/'/g, "''");
+      const rows = await table.query()
+        .where(`id = '${escaped}'`)
+        .select(["id", "path", "uuid", "vector", "embedding_dim"])
+        .limit(1)
+        .toArray();
+      if (rows.length === 0) return null;
+      const row = rows[0];
+      const vector = coerceVector(row.vector);
+      if (!vector || vector.length === 0) return null;
+      return {
+        vector,
+        embeddingDim: Number(row.embedding_dim ?? vector.length),
+        path: String(row.path ?? ""),
+        uuid: String(row.uuid ?? "")
+      };
+    });
   }
 
   /**
@@ -872,61 +1041,63 @@ export class LanceVectorStore {
     distance: number;
     metadata: Record<string, unknown>;
   }>> {
-    const table = await this.getTable();
-    if (!table) return [];
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return [];
 
-    const k = Math.max(1, options.k);
-    let query = table.vectorSearch(options.vector).distanceType("cosine").limit(k);
-    if (options.bypassVectorIndex !== false) {
-      query = query.bypassVectorIndex();
-    }
-    if (options.whereSql?.trim()) {
-      query = query.where(options.whereSql);
-    }
-    if (typeof options.threshold === "number" && Number.isFinite(options.threshold)) {
-      query = query.distanceRange(0, options.threshold);
-    }
+      const k = Math.max(1, options.k);
+      let query = table.vectorSearch(options.vector).distanceType("cosine").limit(k);
+      if (options.bypassVectorIndex !== false) {
+        query = query.bypassVectorIndex();
+      }
+      if (options.whereSql?.trim()) {
+        query = query.where(options.whereSql);
+      }
+      if (typeof options.threshold === "number" && Number.isFinite(options.threshold)) {
+        query = query.distanceRange(0, options.threshold);
+      }
 
-    const rows = await query.select([
-      "id",
-      "path",
-      "uuid",
-      "folder",
-      "type",
-      "workspace",
-      "date_bucket",
-      "project",
-      "status",
-      "mtime",
-      "schema_ver",
-      "_distance"
-    ]).toArray();
+      const rows = await query.select([
+        "id",
+        "path",
+        "uuid",
+        "folder",
+        "type",
+        "workspace",
+        "date_bucket",
+        "project",
+        "status",
+        "mtime",
+        "schema_ver",
+        "_distance"
+      ]).toArray();
 
-    const hits = rows.map((row) => {
-      const distance = typeof row._distance === "number" ? row._distance : Number(row._distance ?? Infinity);
-      return {
-        chunk_id: String(row.id ?? ""),
-        path: String(row.path ?? ""),
-        uuid: String(row.uuid ?? ""),
-        distance,
-        metadata: {
-          folder: String(row.folder ?? ""),
-          type: String(row.type ?? ""),
-          workspace: String(row.workspace ?? ""),
-          date_bucket: String(row.date_bucket ?? ""),
-          project: String(row.project ?? ""),
-          status: String(row.status ?? ""),
-          mtime: Number(row.mtime ?? 0),
-          schema_ver: String(row.schema_ver ?? "")
-        }
-      };
-    }).filter((hit) => Number.isFinite(hit.distance));
+      const hits = rows.map((row) => {
+        const distance = typeof row._distance === "number" ? row._distance : Number(row._distance ?? Infinity);
+        return {
+          chunk_id: String(row.id ?? ""),
+          path: String(row.path ?? ""),
+          uuid: String(row.uuid ?? ""),
+          distance,
+          metadata: {
+            folder: String(row.folder ?? ""),
+            type: String(row.type ?? ""),
+            workspace: String(row.workspace ?? ""),
+            date_bucket: String(row.date_bucket ?? ""),
+            project: String(row.project ?? ""),
+            status: String(row.status ?? ""),
+            mtime: Number(row.mtime ?? 0),
+            schema_ver: String(row.schema_ver ?? "")
+          }
+        };
+      }).filter((hit) => Number.isFinite(hit.distance));
 
-    hits.sort((a, b) => {
-      if (a.distance !== b.distance) return a.distance - b.distance;
-      return a.chunk_id.localeCompare(b.chunk_id);
+      hits.sort((a, b) => {
+        if (a.distance !== b.distance) return a.distance - b.distance;
+        return a.chunk_id.localeCompare(b.chunk_id);
+      });
+      return hits;
     });
-    return hits;
   }
 
   /**
@@ -939,48 +1110,53 @@ export class LanceVectorStore {
     groupBy: string;
     threshold: number;
   }): Promise<Array<{ group: string; distance: number }>> {
-    const table = await this.getTable();
-    if (!table) return [];
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return [];
 
-    const filteredCount = options.whereSql?.trim()
-      ? await table.countRows(options.whereSql)
-      : await table.countRows();
-    if (filteredCount === 0) return [];
+      const filteredCount = options.whereSql?.trim()
+        ? await table.countRows(options.whereSql)
+        : await table.countRows();
+      if (filteredCount === 0) return [];
 
-    let query = table.vectorSearch(options.vector)
-      .distanceType("cosine")
-      .bypassVectorIndex()
-      .distanceRange(0, options.threshold)
-      .limit(Math.max(1, filteredCount));
-    if (options.whereSql?.trim()) {
-      query = query.where(options.whereSql);
-    }
+      let query = table.vectorSearch(options.vector)
+        .distanceType("cosine")
+        .bypassVectorIndex()
+        .distanceRange(0, options.threshold)
+        .limit(Math.max(1, filteredCount));
+      if (options.whereSql?.trim()) {
+        query = query.where(options.whereSql);
+      }
 
-    const rows = await query.select([options.groupBy, "_distance"]).toArray();
-    return rows.map((row) => ({
-      group: String(row[options.groupBy] ?? ""),
-      distance: typeof row._distance === "number" ? row._distance : Number(row._distance ?? Infinity)
-    })).filter((row) => Number.isFinite(row.distance) && row.distance <= options.threshold);
+      const rows = await query.select([options.groupBy, "_distance"]).toArray();
+      return rows.map((row) => ({
+        group: String(row[options.groupBy] ?? ""),
+        distance: typeof row._distance === "number" ? row._distance : Number(row._distance ?? Infinity)
+      })).filter((row) => Number.isFinite(row.distance) && row.distance <= options.threshold);
+    });
   }
 
   async searchLexical(text: string, options: SearchOptions = {}): Promise<SearchResult[]> {
     const trimmed = text.trim();
     if (!trimmed) return [];
-    const table = await this.getTable();
-    if (!table) return [];
     if (!(await this.ensureLexicalIndex())) return [];
 
-    const limit = Math.max(1, options.limit ?? 10);
-    try {
-      let query = table.query().fullTextSearch(trimmed, { columns: [this.lexicalColumn] });
-      const where = buildWhere(options);
-      if (where) query = query.where(where);
-      const rows = await query.limit(limit).select([...SEARCH_COLUMNS, "_score"]).toArray();
-      return rows.map(fromRow);
-    } catch (error) {
-      console.error("Local Smart Lookup lexical search failed", error);
-      return [];
-    }
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table) return [];
+
+      const limit = Math.max(1, options.limit ?? 10);
+      try {
+        let query = table.query().fullTextSearch(trimmed, { columns: [this.lexicalColumn] });
+        const where = buildWhere(options);
+        if (where) query = query.where(where);
+        const rows = await query.limit(limit).select([...SEARCH_COLUMNS, "_score"]).toArray();
+        return rows.map(fromRow);
+      } catch (error) {
+        console.error("Local Smart Lookup lexical search failed", error);
+        return [];
+      }
+    });
   }
 
   async ensureLexicalIndex(rebuild = false): Promise<boolean> {
@@ -1013,6 +1189,8 @@ export class LanceVectorStore {
         replace: true
       });
       this.lexicalIndexReady = true;
+      // Drop cached readers for superseded FTS index partitions.
+      this.recycleConnectionUnlocked();
       return true;
     } catch (error) {
       console.error("Local Smart Lookup failed to build lexical index", error);
@@ -1037,12 +1215,18 @@ export class LanceVectorStore {
     const deleteUnverified = options.deleteUnverified ?? true;
     try {
       const stats = await optimizeWithFtsRecovery({
-        optimize: () => table.optimize({ cleanupOlderThan, deleteUnverified }),
+        optimize: async () => {
+          const current = await this.getTable();
+          if (!current) return undefined;
+          return current.optimize({ cleanupOlderThan, deleteUnverified });
+        },
         rebuildFts: () => this.ensureLexicalIndexUnlocked(true),
         onRecover: (error) =>
           console.warn("Local Smart Lookup optimize panicked; rebuilding lexical index and retrying", error)
       });
       console.info("Local Smart Lookup optimize", stats);
+      // Release old _indices/<uuid> file descriptors & cached readers held by the session.
+      this.recycleConnectionUnlocked();
       return stats ?? null;
     } catch (error) {
       console.error("Local Smart Lookup optimize failed", error);
@@ -1112,17 +1296,11 @@ export class LanceVectorStore {
   /**
    * Export live rows → write fresh Lance table beside the old one → swap dirs.
    * Used when there is not enough free disk for optimize()'s peak rewrite.
+   * Streams in batches so rewriting a large index does not OOM the renderer.
    */
   private async rewriteLiveTableUnlocked(): Promise<void> {
     const table = await this.getTable();
     if (!table) return;
-
-    const rawRows = await table.query().toArray();
-    const rows: Record<string, unknown>[] = [];
-    for (const raw of rawRows) {
-      const normalized = normalizeStorageRow(raw);
-      if (normalized) rows.push(normalized);
-    }
 
     const absDb = this.absoluteDbPath();
     const absTmp = `${absDb}.rewrite-tmp`;
@@ -1130,27 +1308,54 @@ export class LanceVectorStore {
     await fsp.mkdir(absTmp, { recursive: true });
 
     const lancedb = this.loadLanceDb();
-    const tmpConnection = await lancedb.connect(absTmp);
+    const tmpConnection = await this.connectBounded(lancedb, absTmp);
+    let tmpTable: Table | null = null;
+    let totalRows = 0;
+
+    const writeBatch = async (
+      existing: Table | null,
+      rawRows: Record<string, unknown>[]
+    ): Promise<Table | null> => {
+      const normalizedRows: Record<string, unknown>[] = [];
+      for (const raw of rawRows) {
+        const normalized = normalizeStorageRow(raw);
+        if (normalized) normalizedRows.push(normalized);
+      }
+      if (normalizedRows.length === 0) return existing;
+      totalRows += normalizedRows.length;
+      if (!existing) {
+        return tmpConnection.createTable(this.tableName, normalizedRows);
+      }
+      await existing.add(normalizedRows);
+      return existing;
+    };
+
     try {
-      if (rows.length > 0) {
-        const tmpTable = await tmpConnection.createTable(this.tableName, rows);
-        tmpTable.close();
+      const query = table.query();
+      if (typeof query.execute === "function") {
+        for await (const batch of query.execute({ maxBatchLength: REWRITE_BATCH_SIZE })) {
+          const rawRows = typeof batch.toArray === "function" ? batch.toArray() : [];
+          tmpTable = await writeBatch(tmpTable, rawRows);
+        }
+      } else {
+        const rawRows = await query.toArray();
+        for (let offset = 0; offset < rawRows.length; offset += REWRITE_BATCH_SIZE) {
+          tmpTable = await writeBatch(tmpTable, rawRows.slice(offset, offset + REWRITE_BATCH_SIZE));
+        }
       }
     } finally {
+      tmpTable?.close();
       tmpConnection.close();
     }
 
-    this.table?.close();
-    this.table = null;
-    this.connection?.close();
-    this.connection = null;
+    this.recycleConnectionUnlocked();
     this.lexicalIndexReady = false;
 
     await fsp.rm(absDb, { recursive: true, force: true });
     await fsp.rename(absTmp, absDb);
 
     await this.ensureConnection();
-    if (rows.length > 0) {
+    if (totalRows > 0) {
       await this.ensureLexicalIndexUnlocked(true);
     }
   }
@@ -1158,10 +1363,7 @@ export class LanceVectorStore {
   /** Delete the entire LanceDB directory and meta; caller should re-enqueue the vault. */
   async wipeIndex(): Promise<void> {
     return this.withMutationLock(async () => {
-      this.table?.close();
-      this.table = null;
-      this.connection?.close();
-      this.connection = null;
+      this.recycleConnectionUnlocked();
       this.lexicalIndexReady = false;
 
       const abs = this.absoluteDbPath();
@@ -1208,18 +1410,34 @@ export class LanceVectorStore {
     }
   }
 
+  private async connectBounded(lancedb: LanceDbModule, uri: string): Promise<Connection> {
+    if (typeof lancedb.Session === "function") {
+      const session = new lancedb.Session(LANCE_INDEX_CACHE_BYTES, LANCE_METADATA_CACHE_BYTES);
+      return lancedb.connect({ uri, session });
+    }
+    return lancedb.connect(uri);
+  }
+
   private async ensureConnection(): Promise<Connection> {
     if (this.connection) return this.connection;
     if (!(await this.adapter.exists(this.dbPath))) {
       await this.adapter.mkdir(this.dbPath);
     }
     const lancedb = this.loadLanceDb();
-    this.connection = await lancedb.connect(this.absoluteAdapterPath(this.dbPath));
+    const uri = this.absoluteAdapterPath(this.dbPath);
+    if (typeof lancedb.Session === "function") {
+      this.session = new lancedb.Session(LANCE_INDEX_CACHE_BYTES, LANCE_METADATA_CACHE_BYTES);
+      this.connection = await lancedb.connect({ uri, session: this.session });
+    } else {
+      this.session = null;
+      this.connection = await lancedb.connect(uri);
+    }
     return this.connection;
   }
 
   private loadLanceDb(): LanceDbModule {
     if (this.lancedb) return this.lancedb;
+    applyLanceEnvDefaults();
     const pluginMainPath = `${this.absoluteAdapterPath(this.pluginDir)}/main.js`;
     const nodeRequire = require("module").createRequire(pluginMainPath);
     this.lancedb = nodeRequire("@lancedb/lancedb") as LanceDbModule;

@@ -140,9 +140,10 @@ export default class LocalSmartLookupPlugin extends Plugin {
       }
     }));
 
-    this.registerEvent(this.app.vault.on("delete", async () => {
-      const markdownPaths = new Set(this.app.vault.getMarkdownFiles().map((file) => file.path));
-      await this.vectorStore.removeMissingPaths(markdownPaths);
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      if (file instanceof TFile && file.extension === "md") {
+        void this.vectorStore.deletePath(file.path);
+      }
     }));
   }
 
