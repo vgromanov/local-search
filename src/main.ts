@@ -93,6 +93,7 @@ export default class LocalSmartLookupPlugin extends Plugin {
       const queue = new PersistentIndexQueue(this.app, this, this.app.vault.adapter, indexer, store,
         "openrouter", () => initialized, () => {
           if (this.router.ready) return;
+          store.endBootstrap();
           this.router.ready = true;
           this.settings.openRouterBuilt = !!this.settings.openRouterEnabled;
           void this.saveSettings();
@@ -105,6 +106,7 @@ export default class LocalSmartLookupPlugin extends Plugin {
       }
       initialized = this.router.ready;
       const bootstrap = async () => {
+        await store.beginBootstrap();
         await queue.enqueueVault();
         initialized = true;
         queue.schedule(0);

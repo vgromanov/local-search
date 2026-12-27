@@ -172,23 +172,35 @@ export class VaultIndexer {
       return decision;
     }
 
+    const records = await this.embedDocuments([{ file, prepared }]);
+    await this.store.replacePath(prepared.metadata.path, records);
+    return decision;
+  }
+
+  /** Only the cloud queue groups new paths. Existing notes keep individual hash checks. */
+  async indexMissing(files: TFile[]): Promise<void> {
+    const docs: Array<{ file: TFile; prepared: PreparedDocument }> = [];
+    for (const file of files) docs.push({ file, prepared: await this.prepareDocument(file) });
+    await this.store.appendMissing(await this.embedDocuments(docs));
+  }
+
+  private async embedDocuments(docs: Array<{ file: TFile; prepared: PreparedDocument }>): Promise<VectorRecord[]> {
     const settings = this.getSettings();
-    const chunks = chunkText(file, prepared.body, prepared.metadata, settings.chunkSize, settings.chunkOverlap);
+    const chunks = docs.flatMap(({ file, prepared }) =>
+      chunkText(file, prepared.body, prepared.metadata, settings.chunkSize, settings.chunkOverlap)
+        .map(chunk => ({ ...chunk, ...prepared.metadata })));
     const vectors: number[][] = [];
     for (let offset = 0; offset < chunks.length; offset += INDEX_EMBED_BATCH_SIZE) {
       const batchTexts = chunks.slice(offset, offset + INDEX_EMBED_BATCH_SIZE).map((chunk) => chunk.text);
       const batchVectors = await this.modelClient.embed(batchTexts);
+      if (batchVectors.length !== batchTexts.length) throw new Error("Incomplete embedding batch");
       vectors.push(...batchVectors);
     }
-    const records: VectorRecord[] = chunks.map((chunk, index) => ({
+    return chunks.map((chunk, index) => ({
       ...chunk,
-      ...prepared.metadata,
       vector: vectors[index],
-      embeddingDim: vectors[index]?.length ?? 0
-    })).filter((record) => Array.isArray(record.vector) && record.vector.length > 0);
-
-    await this.store.replacePath(file.path, records);
-    return decision;
+      embeddingDim: vectors[index].length
+    }));
   }
 
   async renameFile(oldPath: string, file: TFile): Promise<void> {

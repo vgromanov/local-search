@@ -3,7 +3,7 @@ import { HttpsProxyAgent } from "https-proxy-agent";
 import type { ModelHttpRequest } from "./modelAuth";
 
 export function openRouterTransport(proxy: string): ModelHttpRequest {
-  const agent = proxy ? new HttpsProxyAgent(proxy) : undefined;
+  const agent = proxy ? new HttpsProxyAgent(proxy, { keepAlive: true, maxFreeSockets: 2 }) : undefined;
   return async init => {
     if (!init.headers?.Authorization) throw new Error("Missing OpenRouter key");
     if (new URL(init.url).origin !== "https://openrouter.ai") throw new Error("Invalid OpenRouter host");

@@ -55,7 +55,7 @@ export class PersistentIndexQueue {
     private adapter: DataAdapter,
     private indexer: VaultIndexer,
     private store: LanceVectorStore,
-    profile: "local" | "openrouter" = "local",
+    private profile: "local" | "openrouter" = "local",
     private canRun: () => boolean = () => true,
     private onDrain?: () => void
   ) {
@@ -177,6 +177,33 @@ export class PersistentIndexQueue {
     }
   }
 
+  private async processNewNotes(): Promise<boolean> {
+    const items: QueueItem[] = [];
+    const files: TFile[] = [];
+    let bytes = 0;
+    for (const item of this.items.values()) {
+      const file = this.app.vault.getAbstractFileByPath(item.path);
+      if (item.attempts || !(file instanceof TFile) || file.extension !== "md") break;
+      if (files.length && bytes + file.stat.size > 48_000) break;
+      items.push(item);
+      files.push(file);
+      bytes += file.stat.size;
+      if (files.length === 12) break;
+    }
+    if (!items.length || await this.store.hasAnyPath(items.map(item => item.path))) return false;
+    await this.indexer.indexMissing(files);
+    for (const item of items) {
+      if (this.items.get(item.path) === item) this.items.delete(item.path);
+    }
+    this.stats.processed += items.length;
+    this.stats.embedded += items.length;
+    this.pendingMutations += items.length;
+    this.stats.lastError = "";
+    this.updateQueuedCount();
+    if (this.stats.processed % 50 < items.length) await this.save();
+    return true;
+  }
+
   private async process(): Promise<void> {
     if (!this.canRun() || this.stopped || this.stats.isProcessing || this.maintenanceRunning) return;
     this.stats.isProcessing = true;
@@ -187,6 +214,7 @@ export class PersistentIndexQueue {
         if (!item) break;
         this.stats.processingPath = item.path;
         try {
+          if (this.profile === "openrouter" && await this.processNewNotes()) continue;
           const file = this.app.vault.getAbstractFileByPath(item.path);
           const decision = file instanceof TFile && file.extension === "md"
             ? await this.indexer.indexFile(file)

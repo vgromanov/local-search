@@ -820,7 +820,40 @@ export class LanceVectorStore {
     });
   }
 
+  // During a cloud bootstrap the queue is the sole writer. Keep one small
+  // hash record per path instead of scanning every fragment for each new file.
+  private bootstrapStates?: Map<string, ExistingPathState>;
+
+  async beginBootstrap(): Promise<void> {
+    await this.withMutationLock(async () => {
+      const table = await this.getTable();
+      const states = new Map<string, ExistingPathState>();
+      if (table) {
+        const query = table.query().select(["path", "content_hash", "body_hash", "frontmatter_hash",
+          "chunking_config_hash", "embedding_model", "embedding_dim"]);
+        const collect = (rows: Record<string, unknown>[]) => {
+          for (const row of rows) {
+            const path = String(row.path);
+            if (!states.has(path)) states.set(path, this.readState(row));
+          }
+        };
+        if (query.execute) {
+          for await (const batch of query.execute({ maxBatchLength: STREAM_BATCH_SIZE })) {
+            if (!batch.toArray) throw new Error("Cannot read bootstrap metadata");
+            collect(batch.toArray());
+          }
+        } else collect(await query.toArray());
+      }
+      this.bootstrapStates = states;
+    });
+  }
+
+  endBootstrap(): void {
+    this.bootstrapStates = undefined;
+  }
+
   async paths(): Promise<Set<string>> {
+    if (this.bootstrapStates) return new Set(this.bootstrapStates.keys());
     return this.withRead(async () => {
       const table = await this.getTable();
       if (!table) return new Set();
@@ -852,6 +885,7 @@ export class LanceVectorStore {
   }
 
   async stateForPath(path: string): Promise<ExistingPathState> {
+    if (this.bootstrapStates) return this.bootstrapStates.get(path) ?? { exists: false };
     return this.withRead(async () => {
       const table = await this.getTable();
       if (!table) return { exists: false };
@@ -870,17 +904,20 @@ export class LanceVectorStore {
         .toArray();
 
       if (rows.length === 0) return { exists: false };
-      const row = rows[0];
-      return {
-        exists: true,
-        contentHash: String(row.content_hash ?? ""),
-        bodyHash: String(row.body_hash ?? ""),
-        frontmatterHash: String(row.frontmatter_hash ?? ""),
-        chunkingConfigHash: String(row.chunking_config_hash ?? ""),
-        embeddingModel: String(row.embedding_model ?? ""),
-        embeddingDim: Number(row.embedding_dim ?? 0)
-      };
+      return this.readState(rows[0]);
     });
+  }
+
+  private readState(row: Record<string, unknown>): ExistingPathState {
+    return {
+      exists: true,
+      contentHash: String(row.content_hash ?? ""),
+      bodyHash: String(row.body_hash ?? ""),
+      frontmatterHash: String(row.frontmatter_hash ?? ""),
+      chunkingConfigHash: String(row.chunking_config_hash ?? ""),
+      embeddingModel: String(row.embedding_model ?? ""),
+      embeddingDim: Number(row.embedding_dim ?? 0)
+    };
   }
 
   decideIndex(existing: ExistingPathState, next: {
@@ -901,14 +938,45 @@ export class LanceVectorStore {
     return "content-changed";
   }
 
+  async hasAnyPath(paths: string[]): Promise<boolean> {
+    if (this.bootstrapStates) return paths.some(path => this.bootstrapStates!.has(path));
+    return this.withRead(async () => {
+      const table = await this.getTable();
+      if (!table || !paths.length) return false;
+      const rows = await table.query().where(paths.map(pathWhere).join(" OR "))
+        .select(["path"]).limit(1).toArray();
+      return rows.length > 0;
+    });
+  }
+
+  async appendMissing(records: VectorRecord[]): Promise<void> {
+    return this.withMutationLock(async () => {
+      const paths = Array.from(new Set(records.map(row => row.path)));
+      if (await this.hasAnyPath(paths)) throw new Error("Index changed during embedding. Retrying individually.");
+      await this.appendRows(records);
+    });
+  }
+
+  private async appendRows(records: VectorRecord[]): Promise<void> {
+    if (records.length === 0) return;
+    const table = await this.getTable();
+    const rows = records.map(toRow);
+    try {
+      if (table) await table.add(rows);
+      else this.table = await (await this.ensureConnection()).createTable(this.tableName, rows);
+    } catch (error) {
+      this.endBootstrap(); // A failed write may have committed before the error.
+      throw error;
+    }
+    if (this.bootstrapStates) {
+      for (const row of rows) this.bootstrapStates.set(row.path, this.readState(row));
+    }
+  }
+
   async replacePath(path: string, records: VectorRecord[]): Promise<void> {
     return this.withMutationLock(async () => {
       await this.deletePathUnlocked(path);
-      if (records.length === 0) return;
-      const table = await this.getTable();
-      const rows = records.map(toRow);
-      if (table) await table.add(rows);
-      else this.table = await (await this.ensureConnection()).createTable(this.tableName, rows);
+      await this.appendRows(records);
     });
   }
 
@@ -952,11 +1020,17 @@ export class LanceVectorStore {
           indexed_at: metadata.indexedAt ?? new Date().toISOString()
         }
       });
+      const state = this.bootstrapStates?.get(path);
+      if (state) {
+        state.contentHash = metadata.contentHash;
+        state.frontmatterHash = metadata.frontmatterHash;
+      }
     });
   }
 
   async renamePath(oldPath: string, newPath: string, basename: string, folder: string): Promise<void> {
     return this.withMutationLock(async () => {
+      this.endBootstrap();
       const table = await this.getTable();
       if (!table) return;
       await table.update({
@@ -1365,6 +1439,7 @@ export class LanceVectorStore {
 
   /** Delete the entire LanceDB directory and meta; caller should re-enqueue the vault. */
   async wipeIndex(): Promise<void> {
+    this.endBootstrap();
     return this.withMutationLock(async () => {
       this.recycleConnectionUnlocked();
       this.lexicalIndexReady = false;
@@ -1469,5 +1544,6 @@ export class LanceVectorStore {
     const table = await this.getTable();
     if (!table) return;
     await table.delete(pathWhere(path));
+    this.bootstrapStates?.delete(path);
   }
 }

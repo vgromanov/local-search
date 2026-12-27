@@ -95,3 +95,56 @@ it("creates real independent LanceDB tables without duplicating the first note",
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("batches new cloud notes, preserves vector order and retries without duplicate rows", async () => {
+  const root = await mkdtemp(join(process.cwd(), ".standby-test-"));
+  const adapter = {
+    getBasePath: () => root,
+    exists: path => access(join(root, path)).then(() => true, () => false),
+    mkdir: path => mkdir(join(root, path), { recursive: true }),
+    write: async () => {}
+  };
+  const plugin = { manifest: { dir: "plugin" } };
+  const store = new LanceVectorStore(plugin, adapter, "openrouter");
+  const files = ["a.md", "b's.md", "c.md"].map((path, i) =>
+    Object.assign(new TFile(), { path, basename: String(i), stat: { size: 20, mtime: 10 } }));
+  const app = { vault: {
+    getAbstractFileByPath: path => files.find(f => f.path === path),
+    cachedRead: async file => "note " + file.basename
+  }, metadataCache: { getFileCache: () => ({}) } };
+  const calls = [];
+  const indexer = new bundle.exports.VaultIndexer(app, store, {
+    embed: async texts => {
+      calls.push(texts);
+      return texts.map((_, i) => [i + 1, 1]);
+    }
+  }, () => ({ embeddingModel: "test", chunkSize: 100, chunkOverlap: 10 }));
+  const queue = new PersistentIndexQueue(app, plugin, adapter, indexer, store, "openrouter");
+  try {
+    await store.load();
+    await store.beginBootstrap();
+    for (const file of files) await queue.enqueuePath(file.path);
+    assert.equal(await queue.processNewNotes(), true);
+    assert.deepEqual(calls, [["note 0", "note 1", "note 2"]]);
+    assert.equal(queue.status().queued, 0);
+    assert.equal(await store.count(), 3);
+    const rows = await store.table.query().select(["path", "vector"]).toArray();
+    for (const row of rows) assert.equal(row.vector.get(0), files.findIndex(f => f.path === row.path) + 1);
+    assert.equal((await store.paths()).size, 3);
+    store.endBootstrap();
+    await store.beginBootstrap();
+    assert.equal((await store.paths()).size, 3);
+    await queue.enqueuePath(files[1].path);
+    assert.equal(await queue.processNewNotes(), false);
+    assert.equal(await indexer.indexFile(files[1]), "unchanged");
+    assert.equal(calls.length, 1);
+    assert.equal(await store.count(), 3);
+    await store.deletePath(files[1].path);
+    assert.equal(await store.hasAnyPath([files[1].path]), false);
+    store.endBootstrap();
+    assert.equal(await store.count(), 2);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
