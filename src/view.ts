@@ -84,7 +84,9 @@ export class LocalSmartLookupView extends ItemView {
       : queueStatus.queued > 0
         ? ` · ${queueStatus.queued} queued`
         : "";
-    this.statusEl.setText(`${indexStatus.indexedFiles} files, ${indexStatus.indexedChunks} chunks indexed${queueText}`);
+    const status = this.plugin.providerStatus();
+    const cloud = status.openRouterQueue ? ` · OpenRouter: ${status.openRouterQueue.queued} pending` : "";
+    this.statusEl.setText(`${status.active} · local: ${indexStatus.indexedFiles} files, ${indexStatus.indexedChunks} chunks indexed${queueText}${cloud}`);
   }
 
   private renderEmpty(text: string): void {
@@ -95,7 +97,7 @@ export class LocalSmartLookupView extends ItemView {
   private async runIndex(): Promise<void> {
     try {
       this.renderEmpty("Indexing markdown files...");
-      await this.plugin.indexQueue.enqueueVault();
+      await this.plugin.indexPrimary();
       await this.renderStatus();
       this.renderEmpty("Indexing queued. You can search while the queue works.");
     } catch (error) {
@@ -111,7 +113,7 @@ export class LocalSmartLookupView extends ItemView {
     try {
       this.renderEmpty("Searching...");
       const dataviewFilter = this.dataviewInput.value.trim();
-      const { results, degraded } = await this.plugin.searchService.search(query, {
+      const { results, degraded } = await this.plugin.search(query, {
         dataviewSource: dataviewFilter && !isDataviewQuery(dataviewFilter) ? dataviewFilter : undefined,
         dataviewQuery: isDataviewQuery(dataviewFilter) ? dataviewFilter : undefined
       });

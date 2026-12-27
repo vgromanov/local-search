@@ -471,10 +471,11 @@ export class LanceVectorStore {
   /** Serializes all Lance writers + optimize/wipe (required for deleteUnverified). */
   private mutationTail: Promise<unknown> = Promise.resolve();
 
-  constructor(private plugin: Plugin, private adapter: DataAdapter) {
+  constructor(private plugin: Plugin, private adapter: DataAdapter, profile: "local" | "openrouter" = "local") {
     this.pluginDir = normalizePath(plugin.manifest.dir ?? ".obsidian/plugins/local-smart-lookup");
-    this.dbPath = normalizePath(`${this.pluginDir}/lancedb`);
-    this.metaPath = normalizePath(`${this.pluginDir}/index-meta.json`);
+    const prefix = profile === "local" ? "" : "openrouter-";
+    this.dbPath = normalizePath(`${this.pluginDir}/${prefix}lancedb`);
+    this.metaPath = normalizePath(`${this.pluginDir}/${prefix}index-meta.json`);
   }
 
   private withMutationLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -904,8 +905,10 @@ export class LanceVectorStore {
     return this.withMutationLock(async () => {
       await this.deletePathUnlocked(path);
       if (records.length === 0) return;
-      const table = await this.ensureTable(records);
-      await table.add(records.map(toRow));
+      const table = await this.getTable();
+      const rows = records.map(toRow);
+      if (table) await table.add(rows);
+      else this.table = await (await this.ensureConnection()).createTable(this.tableName, rows);
     });
   }
 
@@ -1459,14 +1462,6 @@ export class LanceVectorStore {
     const names = await connection.tableNames();
     if (!names.includes(this.tableName)) return null;
     this.table = await connection.openTable(this.tableName);
-    return this.table;
-  }
-
-  private async ensureTable(records: VectorRecord[]): Promise<Table> {
-    const existing = await this.getTable();
-    if (existing) return existing;
-    const connection = await this.ensureConnection();
-    this.table = await connection.createTable(this.tableName, records.map(toRow));
     return this.table;
   }
 

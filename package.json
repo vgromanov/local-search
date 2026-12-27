@@ -27,6 +27,7 @@
   },
   "dependencies": {
     "@lancedb/lancedb": "^0.40.0",
-    "emoji-regex": "10.4.0"
+    "emoji-regex": "10.4.0",
+    "https-proxy-agent": "^7.0.6"
   }
 }
