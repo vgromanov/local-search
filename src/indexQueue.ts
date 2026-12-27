@@ -4,6 +4,7 @@ import { normalizePath } from "obsidian";
 import type { CompactResult, IndexDecision, LanceVectorStore } from "./vectorStore";
 import { formatBytes } from "./vectorStore";
 import type { VaultIndexer } from "./indexer";
+import { shouldOptimizeAfterDrain } from "./lanceOptimize";
 import { createCoalescedSaver, parseStoredQueue } from "./queueStore";
 import type { QueueItem, StoredQueue } from "./queueStore";
 
@@ -44,6 +45,8 @@ export class PersistentIndexQueue {
   private stopped = false;
   private stats: QueueStats = emptyStats();
   private maintenanceRunning = false;
+  private pendingMutations = 0;
+  private lastOptimizeAtMs = 0;
   private readonly save = createCoalescedSaver(() => this.writeQueue());
 
   constructor(
@@ -51,10 +54,13 @@ export class PersistentIndexQueue {
     private plugin: Plugin,
     private adapter: DataAdapter,
     private indexer: VaultIndexer,
-    private store: LanceVectorStore
+    private store: LanceVectorStore,
+    private profile: "local" | "openrouter" = "local",
+    private canRun: () => boolean = () => true,
+    private onDrain?: () => void
   ) {
     const pluginDir = normalizePath(plugin.manifest.dir ?? ".obsidian/plugins/local-smart-lookup");
-    this.queuePath = normalizePath(`${pluginDir}/index-queue.json`);
+    this.queuePath = normalizePath(`${pluginDir}/${profile === "local" ? "" : "openrouter-"}index-queue.json`);
   }
 
   async load(): Promise<void> {
@@ -107,6 +113,8 @@ export class PersistentIndexQueue {
     try {
       new Notice("Local Smart Lookup: compacting index (search may slow)...");
       const result = await this.store.compactUntilStable(5);
+      this.pendingMutations = 0;
+      this.lastOptimizeAtMs = Date.now();
       await this.indexer.persistIndexMeta();
       new Notice(
         `Local Smart Lookup: compact done — ${formatBytes(result.beforeBytes)} → ${formatBytes(result.afterBytes)} (${result.passes} pass${result.passes === 1 ? "" : "es"}).`
@@ -129,6 +137,8 @@ export class PersistentIndexQueue {
         this.timer = null;
       }
       this.items.clear();
+      this.pendingMutations = 0;
+      this.lastOptimizeAtMs = 0;
       await this.save();
       new Notice("Local Smart Lookup: wiping index...");
       await this.store.wipeIndex();
@@ -148,7 +158,7 @@ export class PersistentIndexQueue {
   }
 
   schedule(delayMs = 750): void {
-    if (this.stopped || this.stats.isProcessing || this.maintenanceRunning) return;
+    if (!this.canRun() || this.stopped || this.stats.isProcessing || this.maintenanceRunning) return;
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
       this.timer = null;
@@ -167,37 +177,68 @@ export class PersistentIndexQueue {
     }
   }
 
+  private async processNewNotes(): Promise<boolean> {
+    const items: QueueItem[] = [];
+    const files: TFile[] = [];
+    let bytes = 0;
+    for (const item of this.items.values()) {
+      const file = this.app.vault.getAbstractFileByPath(item.path);
+      if (item.attempts || !(file instanceof TFile) || file.extension !== "md") break;
+      if (files.length && bytes + file.stat.size > 48_000) break;
+      items.push(item);
+      files.push(file);
+      bytes += file.stat.size;
+      if (files.length === 12) break;
+    }
+    if (!items.length || await this.store.hasAnyPath(items.map(item => item.path))) return false;
+    await this.indexer.indexMissing(files);
+    for (const item of items) {
+      if (this.items.get(item.path) === item) this.items.delete(item.path);
+    }
+    this.stats.processed += items.length;
+    this.stats.embedded += items.length;
+    this.pendingMutations += items.length;
+    this.stats.lastError = "";
+    this.updateQueuedCount();
+    if (this.stats.processed % 50 < items.length) await this.save();
+    return true;
+  }
+
   private async process(): Promise<void> {
-    if (this.stopped || this.stats.isProcessing || this.maintenanceRunning) return;
+    if (!this.canRun() || this.stopped || this.stats.isProcessing || this.maintenanceRunning) return;
     this.stats.isProcessing = true;
 
     try {
-      while (!this.stopped && this.items.size > 0) {
+      while (this.canRun() && !this.stopped && this.items.size > 0) {
         const item = this.nextItem();
         if (!item) break;
-        this.items.delete(item.path);
         this.stats.processingPath = item.path;
-        this.updateQueuedCount();
-        await this.save();
-
-        const file = this.app.vault.getAbstractFileByPath(item.path);
-        if (!(file instanceof TFile) || file.extension !== "md") {
-          this.stats.processed++;
-          continue;
-        }
-
         try {
-          const decision = await this.indexer.indexFile(file);
+          if (this.profile === "openrouter" && await this.processNewNotes()) continue;
+          const file = this.app.vault.getAbstractFileByPath(item.path);
+          const decision = file instanceof TFile && file.extension === "md"
+            ? await this.indexer.indexFile(file)
+            : await this.store.deletePath(item.path);
+          // A newer edit may have arrived while inference was in flight.
+          if (this.items.get(item.path) === item) this.items.delete(item.path);
+          this.updateQueuedCount();
+          if (this.stats.processed % 50 === 49) await this.save();
           this.stats.processed++;
-          if (countsAsEmbedded(decision)) this.stats.embedded++;
-          if (decision === "metadata-only") this.stats.metadataOnly++;
+          if (decision && countsAsEmbedded(decision)) {
+            this.stats.embedded++;
+            this.pendingMutations++;
+          }
+          if (decision === "metadata-only") {
+            this.stats.metadataOnly++;
+            this.pendingMutations++;
+          }
           if (decision === "unchanged") this.stats.unchanged++;
           this.stats.lastError = "";
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           this.stats.failed++;
           this.stats.lastError = message;
-          this.items.set(item.path, {
+          if (this.items.get(item.path) === item) this.items.set(item.path, {
             ...item,
             attempts: item.attempts + 1,
             lastError: message,
@@ -216,18 +257,28 @@ export class PersistentIndexQueue {
       if (!this.stopped && this.items.size > 0) {
         this.schedule(10_000);
       } else if (!this.stopped && !this.maintenanceRunning) {
-        // Queue drained: fold new fragments into vector + FTS indexes and prune
-        // old Lance versions so disk usage stays bounded.
-        await this.store.optimize();
-        await this.store.ensureLexicalIndex();
-        await this.indexer.persistIndexMeta();
+        this.onDrain?.();
+        if (shouldOptimizeAfterDrain({
+          pendingMutations: this.pendingMutations,
+          lastOptimizeAtMs: this.lastOptimizeAtMs,
+          nowMs: Date.now()
+        })) {
+          // Queue drained with enough mutations or elapsed cooldown: fold new
+          // fragments into vector + FTS indexes and prune old Lance versions.
+          await this.store.optimize();
+          this.pendingMutations = 0;
+          this.lastOptimizeAtMs = Date.now();
+          await this.store.ensureLexicalIndex();
+          await this.indexer.persistIndexMeta();
+        } else if (this.pendingMutations > 0) {
+          await this.store.ensureLexicalIndex();
+        }
       }
     }
   }
 
   private nextItem(): QueueItem | null {
-    return Array.from(this.items.values())
-      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))[0] ?? null;
+    return this.items.values().next().value ?? null;
   }
 
   private setQueuedPath(path: string): void {

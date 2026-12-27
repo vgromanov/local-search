@@ -649,7 +649,8 @@ export function registerRestRoutes(plugin: LocalSmartLookupPlugin): (() => void)
     .get?.(async (_req, res) => {
       sendJson(api, res, {
         index: await plugin.indexer.status(),
-        queue: plugin.indexQueue.status()
+        queue: plugin.indexQueue.status(),
+        providers: plugin.providerStatus()
       });
     });
 
@@ -670,7 +671,7 @@ export function registerRestRoutes(plugin: LocalSmartLookupPlugin): (() => void)
         const queryInstruction = typeof body.queryInstruction === "string" ? body.queryInstruction : undefined;
         const rerankPoolSize = typeof body.rerankPoolSize === "number" ? body.rerankPoolSize : undefined;
         const rerankMaxChars = typeof body.rerankMaxChars === "number" ? body.rerankMaxChars : undefined;
-        const { results, degraded } = await plugin.searchService.search(query, {
+        const { results, degraded } = await plugin.search(query, {
           limit,
           dataviewSource,
           dataviewQuery,
@@ -691,10 +692,11 @@ export function registerRestRoutes(plugin: LocalSmartLookupPlugin): (() => void)
   api.addRoute("/local-smart-lookup/reindex/")
     .post?.(async (_req, res) => {
       try {
-        await plugin.indexQueue.enqueueVault();
+        await plugin.indexPrimary();
         sendJson(api, res, {
           index: await plugin.indexer.status(),
-          queue: plugin.indexQueue.status()
+          queue: plugin.indexQueue.status(),
+          providers: plugin.providerStatus()
         });
       } catch (error) {
         sendError(api, res, 500, error);

@@ -4,7 +4,7 @@ import { rerankDocument, type RerankOptions } from "./searchPipeline";
 import type { LocalSmartLookupSettings, SearchResult } from "./types";
 
 type EmbeddingResponse = {
-  data?: Array<{ embedding: number[] }>;
+  data?: Array<{ embedding: number[]; index?: number }>;
   embeddings?: number[][];
   embedding?: number[];
 };
@@ -68,6 +68,15 @@ export class LocalModelClient {
       throw new Error("Embedding response did not include vectors.");
     }
     if (Array.isArray(json.data)) {
+      if (json.data.every(item => typeof item.index === "number")) {
+        json.data.sort((a, b) => a.index! - b.index!);
+        if (json.data.some((item, i) => item.index !== i)) throw new Error("Invalid embedding indices");
+      }
+      if (json.data.length !== texts.length || json.data.some(item =>
+        !Array.isArray(item.embedding) || !item.embedding.length || !item.embedding.every(Number.isFinite)
+        || (settings.embeddingModel === "qwen/qwen3-embedding-4b" && item.embedding.length !== 2560))) {
+        throw new Error("Incomplete or invalid embedding batch");
+      }
       return json.data.map((item) => item.embedding);
     }
     if (Array.isArray(json.embeddings)) {

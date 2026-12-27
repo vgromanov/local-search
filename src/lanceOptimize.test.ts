@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { isLanceNativePanic, optimizeWithFtsRecovery, shouldRunAnotherOptimizePass } from "./lanceOptimize.ts";
+import {
+  isLanceNativePanic,
+  optimizeWithFtsRecovery,
+  shouldOptimizeAfterDrain,
+  shouldRunAnotherOptimizePass
+} from "./lanceOptimize.ts";
 
 function lancePanic(): Error {
   return Object.assign(new Error("Panic in async function"), { code: "GenericFailure" });
@@ -128,5 +133,53 @@ describe("shouldRunAnotherOptimizePass", () => {
   it("stops when optimize returned no stats and nothing changed", () => {
     assert.equal(shouldRunAnotherOptimizePass(null, 1000, 1000), false);
     assert.equal(shouldRunAnotherOptimizePass(null, 0, 0), false);
+  });
+});
+
+describe("shouldOptimizeAfterDrain", () => {
+  it("skips optimize when no mutations occurred", () => {
+    assert.equal(shouldOptimizeAfterDrain({
+      pendingMutations: 0,
+      lastOptimizeAtMs: 0,
+      nowMs: 1_000_000
+    }), false);
+  });
+
+  it("runs optimize on the first mutation when never optimized in this session", () => {
+    assert.equal(shouldOptimizeAfterDrain({
+      pendingMutations: 1,
+      lastOptimizeAtMs: 0,
+      nowMs: 1_000
+    }), true);
+  });
+
+  it("throttles small edits within the cooldown window", () => {
+    assert.equal(shouldOptimizeAfterDrain({
+      pendingMutations: 5,
+      lastOptimizeAtMs: 100_000,
+      nowMs: 160_000,
+      minMutations: 20,
+      cooldownMs: 600_000
+    }), false);
+  });
+
+  it("runs optimize once mutation threshold is reached inside cooldown", () => {
+    assert.equal(shouldOptimizeAfterDrain({
+      pendingMutations: 20,
+      lastOptimizeAtMs: 100_000,
+      nowMs: 105_000,
+      minMutations: 20,
+      cooldownMs: 600_000
+    }), true);
+  });
+
+  it("runs optimize once cooldown elapses with any pending mutation", () => {
+    assert.equal(shouldOptimizeAfterDrain({
+      pendingMutations: 1,
+      lastOptimizeAtMs: 100_000,
+      nowMs: 700_000,
+      minMutations: 20,
+      cooldownMs: 600_000
+    }), true);
   });
 });

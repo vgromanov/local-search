@@ -1,6 +1,9 @@
 import type { TFile } from "obsidian";
 
 export interface LocalSmartLookupSettings {
+  openRouterEnabled?: boolean;
+  openRouterProxy?: string;
+  openRouterBuilt?: boolean;
   embeddingBaseUrl: string;
   embeddingModel: string;
   embeddingPath: string;

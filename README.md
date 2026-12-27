@@ -16,6 +16,20 @@ This implementation is intentionally local-first:
 - Dataview can narrow the searchable path set before semantic ranking.
 - If the Obsidian Local REST API plugin or newer REST API plugin is installed, this plugin registers extension routes.
 
+## Optional OpenRouter primary and local standby
+
+Existing installations keep local search by default. To enable the second index on desktop:
+
+1. In Local Smart Lookup settings, enter the key in **OpenRouter secret** (Obsidian secret `local-search-openrouter`), or launch Obsidian with `OPENROUTER_API_KEY` in its environment. A GUI launch may not inherit shell variables.
+2. Set the HTTP proxy if needed, for example `http://127.0.0.1:28080`. Leave it blank for direct HTTPS.
+3. Enable **Use OpenRouter with oMLX standby** and reload Obsidian. This starts paid embedding of all indexed Markdown chunks. Searches send query text and reranking candidates to OpenRouter.
+
+The existing `lancedb`, metadata and queue stay local. The new files use the prefix `openrouter-`. The plugin uses `qwen/qwen3-embedding-4b` and `qwen/qwen3-reranker-0.6b`. Local search stays active during the first build. Reloading an interrupted build checks all notes again and skips unchanged chunks.
+
+After the first build, edits wait in the local queue until **Synchronize oMLX standby** or a search failure. Deleted paths are removed immediately. The standby can temporarily return older content. A failed remote vector or rerank request retries the search locally and starts catch-up. After 60 seconds the next search tries OpenRouter again. Disable the toggle and reload for local-only use. Re-enabling reconciles the cloud index.
+
+UI and `/local-smart-lookup/search/` share routing. Inspect `providers` on `/local-smart-lookup/status/` for active search, bootstrap readiness, retry time (Unix milliseconds) and both queues. Original status fields and raw `/si/` operations stay local to preserve vector compatibility. SI embedding calls can wake oMLX. **Index vault** targets the configured primary. Compact and wipe commands affect the local store.
+
 ## Expected local model server
 
 By default the plugin calls:

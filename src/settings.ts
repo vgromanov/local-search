@@ -92,6 +92,40 @@ export class LocalSmartLookupSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
+    new Setting(containerEl).setName("OpenRouter primary").setHeading();
+    new Setting(containerEl)
+      .setName("Use OpenRouter with oMLX standby")
+      .setDesc("Reload after changing providers or proxy. Enabling starts a paid vault index and sends note text to OpenRouter. Local search stays available during the build.")
+      .addToggle(toggle => toggle.setValue(!!this.plugin.settings.openRouterEnabled).onChange(async enabled => {
+        this.plugin.settings.openRouterEnabled = enabled;
+        this.plugin.settings.openRouterBuilt = false;
+        await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl).setName("OpenRouter secret")
+      .setDesc("Uses the Obsidian secret local-search-openrouter or OPENROUTER_API_KEY from the app environment.")
+      .addText(field => {
+        field.inputEl.type = "password";
+        field.setPlaceholder("Replace key");
+        field.inputEl.addEventListener("change", () => {
+          const key = field.getValue().trim();
+          if (key && this.app.secretStorage) this.app.secretStorage.setSecret("local-search-openrouter", key);
+          else if (key) new Notice("This Obsidian version requires OPENROUTER_API_KEY in the app environment.");
+          field.setValue("");
+        });
+      });
+    new Setting(containerEl).setName("HTTP proxy for OpenRouter")
+      .setDesc("Leave blank for direct connections. Reload after changing.")
+      .addText(field => field.setPlaceholder("http://127.0.0.1:28080")
+        .setValue(this.plugin.settings.openRouterProxy ?? "")
+        .onChange(async value => {
+          this.plugin.settings.openRouterProxy = value.trim();
+          await this.plugin.saveSettings();
+        }));
+    const status = this.plugin.providerStatus();
+    new Setting(containerEl).setName("Synchronize oMLX standby")
+      .setDesc(`Active search: ${status.active}. Local pending: ${status.localQueue.queued}. OpenRouter pending: ${status.openRouterQueue?.queued ?? 0}.`)
+      .addButton(button => button.setButtonText("Sync now").onClick(() => this.plugin.syncLocal()));
+    new Setting(containerEl).setName("Local model servers").setHeading();
 
     new Setting(containerEl)
       .setName("Embedding server")
@@ -422,7 +456,7 @@ export class LocalSmartLookupSettingTab extends PluginSettingTab {
             "Wipe & reindex",
             async () => {
               try {
-                await this.plugin.indexQueue.wipeAndReindex();
+                await this.plugin.wipeLocal();
                 this.display();
               } catch (error) {
                 new Notice(`Wipe failed: ${error instanceof Error ? error.message : String(error)}`);
